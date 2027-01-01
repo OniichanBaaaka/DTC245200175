@@ -1,8 +1,10 @@
 using System.Text.Json;
+using System.Text;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Order.Api.Data;
 using Order.Contracts;
+using RabbitMQ.Client;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -63,4 +65,73 @@ app.MapGet("/orders/{id:guid}", async (Guid id, AppDbContext db) =>
 
     return Results.Ok(orderDto);
 }).WithName("GetOrderById");
+
+// Tao don dat mon moi va day vao queue
+app.MapPost("/orders", async ([FromBody] CreateOrderRequest request, AppDbContext db, IConfiguration config) =>
+{
+if (string.IsNullOrWhiteSpace(request.CustomerName) || request.Items == null || !request.Items.Any())
+{
+    return Results.BadRequest(new { Message = "Ten khach hang va danh sach mon an khong duoc de trong" });
+}
+// Tinh tong tien
+var totalAmount = request.Items.Sum(i => i.Price * i.Quantity);
+var now = DateTime.UtcNow;
+
+// Luu don dat mon vao database
+var orderEntity = new OrderEntity
+{
+    Id = Guid.NewGuid(),
+    CustomerName = request.CustomerName,
+    ItemJson = JsonSerializer.Serialize(request.Items),
+    TotalAmount = totalAmount,
+    Status = OrderStatus.Pending,
+    CreatedAt = now,
+    UpdatedAt = now
+};
+
+db.Orders.Add(orderEntity);
+await db.SaveChangesAsync();
+
+// Day don dat mon vao queue RabbitMQ
+var rabbitHost = config["RabbitMQ:Host"] ?? "localhost";
+var factory = new ConnectionFactory() { HostName = rabbitHost };
+
+try
+{
+    using var connection = await factory.CreateConnectionAsync();
+    using var channel = await connection.CreateChannelAsync();
+
+    //khai bao queue
+    await channel.QueueDeclareAsync(
+        queue: "kitchen.oders.jobs",
+        durable: true,
+        exclusive: false,
+        autoDelete: false,
+        arguments: null
+        );
+    var jobMessage = new OrderJobMessages(orderEntity.Id, orderEntity.CreatedAt);
+    var body = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(jobMessage));
+
+    await channel.BasicPublishAsync(
+        exchange: "",
+        routingKey: "kitchen.oders.jobs",
+        body: body
+        );
+    app.Logger.LogInformation("Da day don dat mon vao queue RabbitMQ: {OrderId}", orderEntity.Id);
+}
+catch (Exception ex)
+{
+    app.Logger.LogWarning("Chua the ket noi RabbitMQ ({Host}): {Message}. Don hang da duoc luu DB.", rabbitHost, ex.Message);
+}
+var responseDto = new OrderDto(
+    orderEntity.Id,
+    orderEntity.CustomerName,
+    request.Items,
+    orderEntity.TotalAmount,
+    orderEntity.Status,
+    orderEntity.CreatedAt,
+    orderEntity.UpdatedAt
+);
+return Results.Created($"/oders/{orderEntity.Id}", responseDto);
+}).WithName("CreateOrder");
 app.Run();
